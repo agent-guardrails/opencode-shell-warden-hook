@@ -112,43 +112,45 @@ test("parameter permissions complete a real-checker hook round trip", {
   assert.equal(replies[7]?.message, "Restricted option.")
 })
 
-test("script checks complete a real-checker hook round trip without running shell letters", {
-  skip, timeout: 20_000,
-}, async (t) => {
-  assert.ok(binary && isAbsolute(binary))
-  const configPath = configPathFor(t, {
-    preChecks: [{
-      id: "fixture-check", timeoutMs: 1000, message: "Use a permitted mode.",
+function checkedRule() {
+  return {
+    id: "permitted-mode", action: "allow", message: "Use a permitted mode.",
+    check: {
+      timeoutMs: 1000,
       command: [process.execPath, "-e", `
         const request = JSON.parse(require("node:fs").readFileSync(0, "utf8"))
-        const raw = request.letter.commands[0].raw
-        if (request.protocol !== "shell-warden.precheck.v1" || request.cwdProvenance !== "caller-supplied") {
-          process.stdout.write("Unexpected check request.")
+        if (Object.keys(request).sort().join(",") !== "command,cwd" || request.cwd !== "/repo") {
+          process.stdout.write("Unexpected check context.")
           process.exitCode = 2
-        } else if (raw === "fixture-tool primary") {
+        } else if (request.command.endsWith(" primary") || request.command.endsWith(" unmatched")) {
           process.stdout.write("Choose a narrower mode.")
           process.stderr.write("private-check-stderr")
           process.exitCode = 7
-        } else if (raw === "fixture-tool fallback") {
+        } else if (request.command.endsWith(" fallback")) {
           process.stdout.write(Buffer.from([0xff]))
           process.exitCode = 8
         } else {
           process.stdout.write('{"verdict":"deny","message":"not a decision"}')
         }
       `],
-    }],
-    profiles: [{
-      id: "fixture-tool", executables: ["fixture-tool"], options: {},
-      rules: ["primary", "fallback", "pass"].map((mode) => ({
-        id: mode, action: "allow",
-        match: {
-          arguments: { exact: [mode] },
-          options: { none: true }, environment: { none: true }, paths: { none: true },
-          facts: { none: true }, nestedParts: { none: true },
-        },
-      })),
-    }],
-  })
+    },
+    match: {
+      arguments: { prefix: [], remainder: { each: { oneOf: ["primary", "fallback", "pass"] } } },
+      options: { none: true }, environment: { none: true }, paths: { none: true },
+      facts: { none: true }, nestedParts: { none: true },
+    },
+  }
+}
+
+function checkedProfile(rule = checkedRule()) {
+  return { id: "fixture-tool", executables: ["fixture-tool"], options: {}, rules: [rule] }
+}
+
+test("rule checks deliver ordinary deny messages through the real permission hook", {
+  skip, timeout: 20_000,
+}, async (t) => {
+  assert.ok(binary && isAbsolute(binary))
+  const configPath = configPathFor(t, { profiles: [checkedProfile()] })
   const hook = await setupPermissionHook({
     checker: { command: [binary, "--config", configPath] }, onCheckerError: "ask",
     budgets: { checkTimeoutMs: 4_000 },
@@ -157,11 +159,30 @@ test("script checks complete a real-checker hook round trip without running shel
 
   await hook.completed
 
-  assert.deepEqual(hook.replies, [
-    { requestID: "request-primary", sessionID: "test-session", decision: "reject",
-      message: "Check fixture-check failed (exit 7):\nChoose a narrower mode." },
-    { requestID: "request-fallback", sessionID: "test-session", decision: "reject",
-      message: "Check fixture-check failed (exit 8):\nUse a permitted mode." },
+  assert.deepEqual(hook.replies.map(({ message, ...reply }) => reply), [
+    { requestID: "request-primary", sessionID: "test-session", decision: "reject" },
+    { requestID: "request-fallback", sessionID: "test-session", decision: "reject" },
     { requestID: "request-pass", sessionID: "test-session", decision: "once" },
   ])
+  assert.match(hook.replies[0]?.message ?? "", /Choose a narrower mode\./)
+  assert.match(hook.replies[1]?.message ?? "", /Use a permitted mode\./)
+})
+
+test("rule-check denials use the ordinary per-rule rejection budget", {
+  skip, timeout: 20_000,
+}, async (t) => {
+  assert.ok(binary && isAbsolute(binary))
+  const configPath = configPathFor(t, { profiles: [checkedProfile()] })
+  const hook = await setupPermissionHook({
+    checker: { command: [binary, "--config", configPath] }, onCheckerError: "deny",
+    rejectBudget: { maxRejections: 1 }, budgets: { checkTimeoutMs: 4_000 },
+  }, [askEvent("fixture-tool primary", "first"), askEvent("fixture-tool fallback", "second")])
+  t.after(hook.dispose)
+
+  await hook.completed
+
+  assert.equal(hook.replies.length, 1, "the second denial must return control to the native prompt")
+  assert.equal(hook.replies[0]?.requestID, "request-first")
+  assert.equal(hook.replies[0]?.decision, "reject")
+  assert.match(hook.replies[0]?.message ?? "", /Choose a narrower mode\./)
 })

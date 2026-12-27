@@ -20,14 +20,14 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: agent-guardrails/shell-warden
-          ref: 4833cd0a866a3c226b19d4997a72c5eed13b2fc9
+          ref: 144115d61889bf68d47636df2ce51a01ca0964da
           path: paired-checker
           persist-credentials: false
       - name: Checkout canonical v3 contract
         uses: actions/checkout@v4
         with:
           repository: agent-guardrails/docs
-          ref: e8734cf8801edeb1370c7911befecfd850ad1505
+          ref: a59b793d544773d36332017b6e7e2a16b3f34c06
           path: contract-docs
           persist-credentials: false
       - name: Verify canonical verdict mirror

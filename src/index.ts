@@ -59,21 +59,18 @@ export default Plugin.define({
     const rejectBudgets = new RejectBudgets(cfg.rejectBudget.maxRejections, cfg.rejectBudget.windowMs)
 
     const myLocation = ctx.location?.directory ?? ""
-    const controller = new AbortController()
-    const reply = async (sessionID: string, requestID: string, decision: "once" | "reject", message?: string) => {
-      if (controller.signal.aborted) return
-      await (ctx as any).permission.reply({
+    const reply = (sessionID: string, requestID: string, decision: "once" | "reject", message?: string) =>
+      (ctx as any).permission.reply({
         sessionID,
         requestID,
         decision,
         ...(message !== undefined ? { message } : {}),
       })
-    }
 
+    const controller = new AbortController()
     void (async () => {
       try {
         for await (const ev of ctx.event.subscribe({ signal: controller.signal })) {
-          if (controller.signal.aborted) break
           if ((ev as any).type !== "permission.asked") continue
           const d = (ev as any).data as AskData | undefined
           if (!d?.id || !d?.sessionID || !d?.action || !Array.isArray(d.resources) || d.resources.length === 0) continue
@@ -117,18 +114,8 @@ export default Plugin.define({
             }
 
             const outcome: CheckerOutcome = await checker.check(letter)
-            if (controller.signal.aborted) break
-            debugSink?.({
-              ts: new Date().toISOString(), invocationId, action: d.action,
-              outcomeOk: outcome.kind === "verdict", outcome: outcome.kind,
-            })
-            if (outcome.kind === "precheck-failure") {
-              await reply(d.sessionID, d.id, "reject", outcome.failure.message).catch(() => {
-                log("warn", "precheck rejection reply failed — request left to the human (fail-closed)")
-              })
-              continue
-            }
-            if (outcome.kind === "error") {
+            debugSink?.({ ts: new Date().toISOString(), invocationId, action: d.action, outcomeOk: outcome.ok })
+            if (!outcome.ok) {
               log(cfg.logLevel === "debug" ? "debug" : "warn", `degrade (${outcome.reason}) for ${invocationId}`)
               if (cfg.onCheckerError === "deny") {
                 await reply(d.sessionID, d.id, "reject", undefined).catch(() => { /* human resolves */ })
@@ -160,7 +147,7 @@ export default Plugin.define({
           }
         }
       } catch (e) {
-        if (!controller.signal.aborted) log("error", `event subscription error: ${String(e).slice(0, 200)}`)
+        log("error", `event subscription error: ${String(e).slice(0, 200)}`)
       }
     })()
 
@@ -170,6 +157,6 @@ export default Plugin.define({
       })
     }
 
-    return () => { controller.abort(); checker.dispose() }
+    return () => { controller.abort() }
   },
 })
