@@ -1,17 +1,14 @@
 // One-shot checker invoker — docs/spec/shell-warden/02-letter-verdict.md (v2.0).
-// Spawn the checker for each check with an EMPTY environment (I1), feed exactly
-// one letter, read exactly one verdict. Any deviation (exit≠0, timeout, non-JSON,
-// shape mismatch, oversize) is a checker defect ⇒ degrade (§2.4 / 09 §9.4):
-// the hook never parses garbage into a verdict.
+// One letter in, either a v3 verdict (exit 0) or an attributed precheck
+// failure (exit 3) out. Anything else is a checker defect (03 §3.3).
 
 import { spawn } from "node:child_process"
 import { createHash } from "node:crypto"
 import { readFileSync } from "node:fs"
 import { TextDecoder } from "node:util"
-import type { Letter } from "./types.ts"
-import { MAX_VERDICT_BYTES } from "./types.ts"
+import { MAX_PRECHECK_FAILURE_BYTES, parsePrecheckFailure, type PrecheckFailure } from "./precheck-failure.ts"
+import { MAX_VERDICT_BYTES, type Letter, type V3Result } from "./types.ts"
 import { parseV3Envelope } from "./verdict-v3.ts"
-import type { V3Result } from "./types.ts"
 
 export interface CheckerOptions {
   command: string[]
@@ -22,7 +19,11 @@ export interface CheckerOptions {
   log: (level: "debug" | "info" | "warn" | "error", msg: string) => void
 }
 
-export type CheckerOutcome = { ok: true; verdict: V3Result } | { ok: false; reason: string }
+type CheckerError = { kind: "error"; reason: string }
+export type CheckerOutcome =
+  | { kind: "verdict"; verdict: V3Result }
+  | { kind: "precheck-failure"; failure: PrecheckFailure }
+  | CheckerError
 
 // Binary pin (I8): sha256 of checker.command[0]; mismatch = fatal for every spawn.
 let pinState: "unverified" | "ok" | "mismatch" | "unreadable" = "unverified"
@@ -39,7 +40,8 @@ export function verifyPin(o: CheckerOptions): void {
 }
 
 export class CheckerInvoker {
-  private inflight = 0
+  private readonly inflight = new Set<() => void>()
+  private disposed = false
   private readonly opts: CheckerOptions
 
   constructor(opts: CheckerOptions) {
@@ -47,14 +49,15 @@ export class CheckerInvoker {
   }
 
   async check(letter: Letter): Promise<CheckerOutcome> {
-    if (this.inflight >= this.opts.maxConcurrentSpawns) return { ok: false, reason: "spawn budget exceeded (local degrade)" }
-    if (pinState === "mismatch" || pinState === "unreadable") return { ok: false, reason: `checker sha256 pin ${pinState}` }
-    this.inflight++
-    try {
-      return await this.runOnce(letter)
-    } finally {
-      this.inflight--
-    }
+    if (this.disposed) return { kind: "error", reason: "checker invoker disposed" }
+    if (this.inflight.size >= this.opts.maxConcurrentSpawns) return { kind: "error", reason: "spawn budget exceeded (local degrade)" }
+    if (pinState === "mismatch" || pinState === "unreadable") return { kind: "error", reason: `checker sha256 pin ${pinState}` }
+    return this.runOnce(letter)
+  }
+
+  dispose(): void {
+    this.disposed = true
+    for (const cancel of this.inflight) cancel()
   }
 
   private runOnce(letter: Letter): Promise<CheckerOutcome> {
@@ -67,9 +70,12 @@ export class CheckerInvoker {
       })
 
       const output = Buffer.allocUnsafe(MAX_VERDICT_BYTES)
+      const stderr = Buffer.allocUnsafe(MAX_PRECHECK_FAILURE_BYTES)
       let retainedBytes = 0
+      let stderrBytes = 0
+      let stderrOverflow = false
       let settled = false
-      let anomaly: { readonly ok: false; readonly reason: string } | undefined
+      let anomaly: CheckerError | undefined
       let deadlineTimer: ReturnType<typeof setTimeout> | undefined
       let killTimer: ReturnType<typeof setTimeout> | undefined
       const done = (o: CheckerOutcome) => {
@@ -77,15 +83,29 @@ export class CheckerInvoker {
         settled = true
         if (deadlineTimer !== undefined) clearTimeout(deadlineTimer)
         if (killTimer !== undefined) clearTimeout(killTimer)
+        this.inflight.delete(cancel)
         resolve(o)
       }
       const terminate = (reason: string) => {
-        if (anomaly !== undefined) return
-        anomaly = { ok: false, reason }
+        if (settled || anomaly !== undefined) return
+        const failure: CheckerError = { kind: "error", reason }
+        anomaly = failure
+        // Descendants can outlive the checker and retain its pipe writers.
+        // For a failed check, stop reading and track only the direct child.
+        child.stdin.destroy()
+        child.stdout.destroy()
+        child.stderr.destroy()
+        if (child.exitCode !== null || child.signalCode !== null) { done(failure); return }
+        killTimer = setTimeout(() => {
+          child.kill("SIGKILL")
+          child.unref()
+          done(failure)
+        }, killGraceMs)
         child.kill("SIGTERM")
-        killTimer = setTimeout(() => { child.kill("SIGKILL") }, killGraceMs)
       }
 
+      const cancel = () => terminate("checker check cancelled")
+      this.inflight.add(cancel)
       deadlineTimer = setTimeout(() => { terminate("checker timed out") }, checkTimeoutMs)
 
       child.stdout?.on("data", (chunk: Buffer) => {
@@ -108,29 +128,55 @@ export class CheckerInvoker {
           log("debug", `checker termination error: ${err.message}`)
           return
         }
-        done({ ok: false, reason: `spawn failure: ${err.message}` })
+        done({ kind: "error", reason: `spawn failure: ${err.message}` })
       })
       child.stdin?.on("error", () => { /* EPIPE on early exit — close handler decides */ })
-      child.stdio[2]?.on("data", (chunk: Buffer) => log("debug", `checker: ${String(chunk).trim()}`))
+      child.stderr.on("data", (chunk: Buffer) => {
+        const copied = chunk.copy(stderr, stderrBytes, 0, Math.min(chunk.length, stderr.length - stderrBytes))
+        stderrBytes += copied
+        stderrOverflow ||= copied < chunk.length
+      })
 
       child.stdin?.end(JSON.stringify(letter))
 
+      child.on("exit", () => { if (anomaly !== undefined) done(anomaly) })
       child.on("close", (code) => {
-        if (anomaly !== undefined) { done(anomaly); return }
-        if (code !== 0) { done({ ok: false, reason: `checker exit ${code ?? "signal"}` }); return }
-        if (retainedBytes === 0) { done({ ok: false, reason: "checker produced no verdict" }); return }
+        if (settled || anomaly !== undefined) return
+        const diagnostics = stderr.subarray(0, stderrBytes)
+        if (code === 3) {
+          const failure = retainedBytes === 0 && !stderrOverflow
+            ? parsePrecheckFailure(letter.invocation.id, diagnostics)
+            : undefined
+          done(failure !== undefined
+            ? { kind: "precheck-failure", failure }
+            : { kind: "error", reason: "invalid checker precheck failure (exit 3)" })
+          return
+        }
+        if (stderrBytes > 0) {
+          let diagnostic: string
+          try {
+            // Replacement decoding can expand the retained 8 KiB beyond the
+            // 16 KiB rendered-log bound. Omit invalid UTF-8 instead.
+            diagnostic = new TextDecoder("utf-8", { fatal: true }).decode(diagnostics).trim()
+          } catch {
+            diagnostic = "[invalid UTF-8 diagnostic omitted]"
+          }
+          log("debug", `checker: ${diagnostic}${stderrOverflow ? " … [truncated]" : ""}`)
+        }
+        if (code !== 0) { done({ kind: "error", reason: `checker exit ${code ?? "signal"}` }); return }
+        if (retainedBytes === 0) { done({ kind: "error", reason: "checker produced no verdict" }); return }
         let out: string
         try {
           out = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(output.subarray(0, retainedBytes))
         } catch (error) {
           if (!(error instanceof TypeError)) throw error
-          done({ ok: false, reason: "checker produced invalid UTF-8" })
+          done({ kind: "error", reason: "checker produced invalid UTF-8" })
           return
         }
         // One parser, one response version (12 §12.6, ADR-0026): exact v3 only.
         // No fallback, no v1 read — every anomaly is a checker defect.
         const parsed = parseV3Envelope(letter, out)
-        done(parsed.ok ? { ok: true, verdict: parsed.value } : { ok: false, reason: parsed.reason })
+        done(parsed.ok ? { kind: "verdict", verdict: parsed.value } : { kind: "error", reason: parsed.reason })
       })
     })
   }

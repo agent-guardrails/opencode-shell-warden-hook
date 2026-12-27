@@ -3,6 +3,8 @@ import type { Letter } from "../../src/types.ts"
 
 export const NODE = process.execPath
 export const MOCK = new URL("./mock-checker.mjs", import.meta.url).pathname
+export const mockCommand = (behavior: Record<string, unknown>): string[] =>
+  [NODE, MOCK, "--behavior", JSON.stringify(behavior)]
 
 export const letter: Letter = {
   version: 1,
@@ -37,6 +39,15 @@ export const verdictBody = (over: Record<string, unknown> = {}, commandOver: Rec
     protocol: V3_PROTOCOL,
     result: { invocationId: "msg:call", verdict: "allow", commands: [command(commandOver)], ...over },
   })
+
+export const precheckFailureBody = (over: Record<string, unknown> = {}): string => JSON.stringify({
+  protocol: "shell-warden.precheck-failure.v1",
+  invocationId: "msg:call",
+  checkId: "search-scope",
+  reason: "nonzero-exit",
+  message: "Check search-scope failed (exit 1):\nSelect a file or subdirectory.",
+  ...over,
+})
 
 export const makeOpts = (over: Partial<CheckerOptions> = {}): CheckerOptions => ({
   command: [NODE, MOCK, "--behavior", JSON.stringify({})],

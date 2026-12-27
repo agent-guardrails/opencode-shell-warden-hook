@@ -3,17 +3,14 @@ import assert from "node:assert/strict"
 import { CheckerInvoker, RejectBudgets, verifyPin } from "../src/checker.ts"
 import type { Letter } from "../src/types.ts"
 import { MAX_VERDICT_BYTES } from "../src/types.ts"
-import { writeFileSync } from "node:fs"
 import { MOCK, NODE, V3_PROTOCOL, command, letter, makeOpts, verdictBody } from "./helpers/checker-fixture.ts"
 
-test("valid v2 envelope passes through", async () => {
+test("valid v3 envelope passes through", async () => {
   const invoker = new CheckerInvoker(makeOpts({ command: [NODE, MOCK, "--behavior", JSON.stringify({ stdout: verdictBody() })] }))
   const out = await invoker.check(letter)
-  assert.equal(out.ok, true)
-  if (out.ok) {
-    assert.equal(out.verdict.verdict, "allow")
-    assert.equal(out.verdict.commands[0]?.ruleId, "git/allow-status")
-  }
+  assert.equal(out.kind, "verdict")
+  assert.equal(out.verdict.verdict, "allow")
+  assert.equal(out.verdict.commands[0]?.ruleId, "git/allow-status")
 })
 
 test("deny with prescriptive message passes", async () => {
@@ -23,8 +20,8 @@ test("deny with prescriptive message passes", async () => {
   )
   const invoker = new CheckerInvoker(makeOpts({ command: [NODE, MOCK, "--behavior", JSON.stringify({ stdout: body })] }))
   const out = await invoker.check(letter)
-  assert.equal(out.ok, true)
-  if (out.ok) assert.equal(out.verdict.message, "history rewrite")
+  assert.equal(out.kind, "verdict")
+  assert.equal(out.verdict.message, "history rewrite")
 })
 
 test("ask verdict passes (hook escalates by silence)", async () => {
@@ -34,43 +31,43 @@ test("ask verdict passes (hook escalates by silence)", async () => {
   )
   const invoker = new CheckerInvoker(makeOpts({ command: [NODE, MOCK, "--behavior", JSON.stringify({ stdout: body })] }))
   const out = await invoker.check(letter)
-  assert.equal(out.ok, true)
-  if (out.ok) assert.equal(out.verdict.verdict, "ask")
+  assert.equal(out.kind, "verdict")
+  assert.equal(out.verdict.verdict, "ask")
 })
 
 test("non-zero exit degrades; stdout ignored", async () => {
-  const invoker = new CheckerInvoker(makeOpts({ command: [NODE, MOCK, "--behavior", JSON.stringify({ stdout: verdictBody(), exit: 3 })] }))
+  const invoker = new CheckerInvoker(makeOpts({ command: [NODE, MOCK, "--behavior", JSON.stringify({ stdout: verdictBody(), exit: 2 })] }))
   const out = await invoker.check(letter)
-  assert.deepEqual(out, { ok: false, reason: "checker exit 3" })
+  assert.deepEqual(out, { kind: "error", reason: "checker exit 2" })
 })
 
 test("spawn failure degrades", async () => {
   const invoker = new CheckerInvoker(makeOpts({ command: ["/path/that/does/not/exist"] }))
   const out = await invoker.check(letter)
-  assert.equal(out.ok, false)
-  if (!out.ok) assert.match(out.reason, /spawn failure/)
+  assert.equal(out.kind, "error")
+  assert.match(out.reason, /spawn failure/)
 })
 
 test("non-json output degrades", async () => {
   const invoker = new CheckerInvoker(makeOpts({ command: [NODE, MOCK, "--behavior", JSON.stringify({ stdout: "banana" })] }))
   const out = await invoker.check(letter)
-  assert.equal(out.ok, false)
+  assert.equal(out.kind, "error")
 })
 
 test("trailing bytes after the one verdict degrades", async () => {
   const invoker = new CheckerInvoker(makeOpts({ command: [NODE, MOCK, "--behavior", JSON.stringify({ stdout: verdictBody() + "…" })] }))
-  assert.equal((await invoker.check(letter)).ok, false)
+  assert.equal((await invoker.check(letter)).kind, "error")
 })
 
 test("invocationId mismatch degrades (fail-closed, I10)", async () => {
   const invoker = new CheckerInvoker(makeOpts({ command: [NODE, MOCK, "--behavior", JSON.stringify({ stdout: verdictBody({ invocationId: "other:1" }) })] }))
-  assert.equal((await invoker.check(letter)).ok, false)
+  assert.equal((await invoker.check(letter)).kind, "error")
 })
 
 test("aggregate deny without message degrades", async () => {
   const body = verdictBody({ verdict: "deny" }, { verdict: "deny" })
   const invoker = new CheckerInvoker(makeOpts({ command: [NODE, MOCK, "--behavior", JSON.stringify({ stdout: body })] }))
-  assert.equal((await invoker.check(letter)).ok, false)
+  assert.equal((await invoker.check(letter)).kind, "error")
 })
 
 test("flat v1 response degrades — no v1 read, no fallback (ADR-0023)", async () => {
@@ -81,27 +78,26 @@ test("flat v1 response degrades — no v1 read, no fallback (ADR-0023)", async (
   })
   const invoker = new CheckerInvoker(makeOpts({ command: [NODE, MOCK, "--behavior", JSON.stringify({ stdout: flatV1 })] }))
   const out = await invoker.check(letter)
-  assert.equal(out.ok, false)
-  if (!out.ok) assert.match(out.reason, /protocol/)
+  assert.equal(out.kind, "error")
+  assert.match(out.reason, /protocol/)
 })
 
 test("unknown and non-string protocol degrade", async () => {
   for (const protocol of ["shell-warden.verdict.v2", "shell-warden.verdict.v4", 42]) {
     const body = JSON.stringify({ protocol, result: JSON.parse(verdictBody()).result })
     const invoker = new CheckerInvoker(makeOpts({ command: [NODE, MOCK, "--behavior", JSON.stringify({ stdout: body })] }))
-    assert.equal((await invoker.check(letter)).ok, false, `protocol ${String(protocol)}`)
+    assert.equal((await invoker.check(letter)).kind, "error", `protocol ${String(protocol)}`)
   }
 })
 
-test("malformed v2 degrades without falling back to v1", async () => {
-  // valid flat v1 nested inside a v2 envelope is still an anomaly
+test("a v3 protocol without the result envelope degrades", async () => {
   const body = JSON.stringify({ protocol: V3_PROTOCOL, invocationId: "msg:call", verdict: "allow" })
   const invoker = new CheckerInvoker(makeOpts({ command: [NODE, MOCK, "--behavior", JSON.stringify({ stdout: body })] }))
   const out = await invoker.check(letter)
-  assert.equal(out.ok, false)
+  assert.equal(out.kind, "error")
 })
 
-test("impossible v2 tuples degrade (invalid allow, opaque allow, raw allow)", async () => {
+test("impossible v3 tuples degrade (invalid allow, opaque allow, raw allow)", async () => {
   const cases = [
     verdictBody({}, { classification: "invalid", match: "raw" }),
     verdictBody({}, { classification: "opaque", match: "raw" }),
@@ -112,7 +108,7 @@ test("impossible v2 tuples degrade (invalid allow, opaque allow, raw allow)", as
   for (const body of cases) {
     const invoker = new CheckerInvoker(makeOpts({ command: [NODE, MOCK, "--behavior", JSON.stringify({ stdout: body })] }))
     const out = await invoker.check(letter)
-    assert.equal(out.ok, false, `must degrade: ${body.slice(0, 80)}…`)
+    assert.equal(out.kind, "error", `must degrade: ${body.slice(0, 80)}…`)
   }
 })
 
@@ -130,7 +126,7 @@ test("oversize output degrades at the pre-parse 64 KiB cap", async () => {
   assert.ok(Buffer.byteLength(body, "utf8") > MAX_VERDICT_BYTES)
   const invoker = new CheckerInvoker(makeOpts({ command: [NODE, MOCK, "--behavior", JSON.stringify({ stdout: body })] }))
   const out = await invoker.check(letter)
-  assert.equal(out.ok, false)
+  assert.equal(out.kind, "error")
 })
 
 test("commands count mismatch degrades", async () => {
@@ -143,7 +139,7 @@ test("commands count mismatch degrades", async () => {
     },
   })
   const invoker = new CheckerInvoker(makeOpts({ command: [NODE, MOCK, "--behavior", JSON.stringify({ stdout: body })] }))
-  assert.equal((await invoker.check(letter)).ok, false)
+  assert.equal((await invoker.check(letter)).kind, "error")
 })
 
 test("aggregate mismatch degrades (deny > ask > allow enforced)", async () => {
@@ -169,7 +165,7 @@ test("aggregate mismatch degrades (deny > ask > allow enforced)", async () => {
       { index: 1, raw: "git status --wat", cwd: "" },
     ],
   }
-  assert.equal((await invoker.check(wideLetter)).ok, false)
+  assert.equal((await invoker.check(wideLetter)).kind, "error")
 })
 
 test("timeout degrades", async () => {
@@ -178,13 +174,13 @@ test("timeout degrades", async () => {
     checkTimeoutMs: 150, killGraceMs: 50,
   }))
   const out = await invoker.check(letter)
-  assert.deepEqual(out, { ok: false, reason: "checker timed out" })
+  assert.deepEqual(out, { kind: "error", reason: "checker timed out" })
 })
 
 test("empty stdout degrades", async () => {
   const invoker = new CheckerInvoker(makeOpts({ command: [NODE, MOCK, "--behavior", JSON.stringify({ stdout: "" })] }))
   const out = await invoker.check(letter)
-  assert.deepEqual(out, { ok: false, reason: "checker produced no verdict" })
+  assert.deepEqual(out, { kind: "error", reason: "checker produced no verdict" })
 })
 
 test("spawn budget exhausted degrades locally", async () => {
@@ -194,17 +190,16 @@ test("spawn budget exhausted degrades locally", async () => {
   })
   const invoker = new CheckerInvoker(opts)
   const [a, b] = await Promise.all([invoker.check(letter), invoker.check(letter)])
-  const reasons = [a, b].map((x) => (x.ok ? "ok" : x.reason))
+  const reasons = [a, b].map((x) => (x.kind === "error" ? x.reason : x.kind))
   assert.equal(reasons.filter((r) => r.includes("spawn budget")).length, 1)
 })
 
 test("sha256 pin mismatch refuses every spawn", async () => {
-  writeFileSync("/tmp/sw-pin-probe", "x")
-  const opts = makeOpts({ command: ["/tmp/sw-pin-probe"], sha256: "a".repeat(64) })
+  const opts = makeOpts({ command: [NODE, MOCK], sha256: "a".repeat(64) })
   verifyPin(opts)
   const invoker = new CheckerInvoker(opts)
   const out = await invoker.check(letter)
-  assert.match(out.ok === false ? out.reason : "", /pin/)
+  assert.deepEqual(out, { kind: "error", reason: "checker sha256 pin mismatch" })
 })
 
 test("reject budget spends then exhausts per rule+session", () => {
